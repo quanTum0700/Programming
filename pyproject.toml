@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-efficiency-attack"
+version = "0.1.0"
+description = "White-box efficiency (latency/energy) attack for Hugging Face LLMs, generalizing NMTSloth (FSE'22) to seq2seq and causal architectures."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = { text = "MIT" }
+dependencies = [
+    "torch==2.5.1",
+    "transformers==4.44.2",
+    "numpy==1.26.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.3",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
