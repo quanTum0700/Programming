@@ -42,15 +42,15 @@ nothing outside `adapters/` may import `torch.nn`, inspect `model.config`, or
 call `model.generate()`/`model.forward()` directly. `attacker.py:3-12` and
 `metrics.py:3-5` restate the same constraint for their own files. The two
 abstract methods every adapter must implement are `forward_from_embeddings`
-and `generate_and_count` (`adapters/base.py:247-292`) — chosen because those
+and `generate_and_count` (`adapters/base.py:193-201`) — chosen because those
 are the only two places seq2seq and causal generation genuinely differ;
 everything else (embedding lookup, tokenizer access, special-token ids) is
-implemented once in the base class (`adapters/base.py:213-245`).
+implemented once in the base class (`adapters/base.py:91-162`).
 
 ### 4. How would you add support for a new architecture, e.g. Llama or a vision-language model?
 
 Add one adapter class implementing `forward_from_embeddings` and
-`generate_and_count`, and add one branch to `adapters/factory.py:58-60`'s
+`generate_and_count`, and add one branch to `adapters/factory.py:41-43`'s
 `build_adapter()`. Nothing in `attacker.py`, `perturbation.py`, or
 `objectives.py` changes — they only ever call adapter methods. `CausalAdapter`
 (`adapters/causal.py`) is a worked example of exactly this: the reference
@@ -62,15 +62,40 @@ point 3), so this file is new work, not a port, built purely against the
 
 The reference reads `self.embedding.grad` where `self.embedding =
 model.get_input_embeddings().weight` (`reference/src/base_attack.py:22,202`).
-Because `nn.Embedding`'s backward sums gradient contributions from every
-position that uses the same token id, if a word appears twice in the
-sentence you cannot tell the two occurrences' gradients apart. `embed()`
-(`adapters/base.py:227-245`) instead detaches and clones a fresh
-`[1, seq_len, hidden]` leaf tensor, so its `.grad` after `backward()` gives
-one gradient vector *per position*, not per vocabulary row. This is a
-deliberate improvement, documented as diverging from the reference per the
-working agreement's "flag discrepancies, don't silently reconcile" rule
-(`adapters/base.py:11-26`).
+That has two consequences. First, `nn.Embedding`'s backward sums gradient
+contributions from every position using the same token id, so if a word
+appears twice you cannot tell the two occurrences apart. Second, and less
+obvious: on a tied-embedding model the tensor isn't an input gradient at
+all. t5-small's encoder, decoder and `lm_head` share one matrix
+(`config.tie_word_embeddings=True`), so `weight.grad` is a sum over three
+paths — measured, only ~31% of the gradient magnitude on the sentence's own
+rows comes from the encoder input path, and all 32128 rows are non-zero for
+a 15-distinct-token sentence.
+
+`embed()` (`adapters/base.py:137-162`) instead builds a dedicated
+`[1, seq_len, hidden]` leaf tensor, so its `.grad` after `backward()` is one
+clean gradient vector *per position*.
+
+The motivation is architectural, not performance. Candidate scoring indexes
+`grad[pos]` and the budget counts positions, so a position-keyed gradient is
+what the rest of the library requires. I ran an ablation rather than assume
+it also attacks better, and **it does not**: on t5-small over 4 inputs,
+per-position totalled 309 length gain versus 398 and 384 for the two
+per-token-id variants (34.3 vs 36.2 vs 42.7 gain per perturbation).
+Per-position led on 3 of the 4 inputs (309 vs 296) and lost overall to a
+single zero-gain run, where it corrupted the `summarize:` task prefix and T5
+degenerated into echoing its input — which points at a missing
+prefix-protection guard, not at the gradient granularity. n=4, one model,
+with ceiling effects from `max_new_tokens`; a pilot, not evidence. The
+earlier "deliberate improvement" claim in the code comment was unverified
+and has been removed.
+
+No `.detach()`/`.clone()`: `__init__` freezes every model parameter, so
+`F.embedding`'s output is already a non-grad-tracking leaf and both calls
+were verified to be exact no-ops (bit-identical `embeds.grad` on t5-small
+and tiny-random-gpt2; 70/70 tests pass either way). This does couple
+`embed()` to that freeze — unfreeze the model and `embeds.grad` goes None,
+which `perturbation.py:74` turns into a loud `RuntimeError`.
 
 ### 6. How is the perturbation budget enforced — and why does that differ from the reference?
 
@@ -80,7 +105,7 @@ The reference's only enforced budget is a fixed iteration count,
 instead tracks `modified_positions` as an actual set
 (`perturbation.py:48-65`, `perturbation.py:230-232`) and refuses to consider
 any position outside it once the set reaches `perturbation_budget`
-(`perturbation.py:332-342`) — a hard guarantee by construction, checked
+(`perturbation.py:238-248`) — a hard guarantee by construction, checked
 before any gradient is even computed, not a post-hoc filter on the result.
 This is possible cleanly because every substitution replaces one token with
 one token at a fixed position — never inserting or deleting — so token
@@ -108,7 +133,7 @@ real simplification, documented as such (`adapters/base.py:28-43`).
 
 Because the objective is "make the model less confident it should stop or
 continue as it currently would" — that's inherently self-referential. The
-loss (`objectives.py:84-158`, `leave_eos_target_loss`) reads `target_ids`
+loss (`objectives.py:64-101`, `leave_eos_target_loss`) reads `target_ids`
 from `adapter.generate_and_count`'s real output
 (`perturbation.py:158-161`, `_compute_gradient_impl`), then teacher-forces
 exactly that sequence to get per-step probabilities to suppress. This
@@ -120,7 +145,7 @@ comes from the model's own decoded sequence, not a label).
 At every decoded step, sum two probabilities — the model's assigned
 probability for the EOS token, and its assigned probability for whichever
 token it actually chose at that step (its own confidence) — and push that
-sum toward zero via binary cross-entropy (`objectives.py:148-158`). This
+sum toward zero via binary cross-entropy (`objectives.py:96-101`). This
 never mentions token count directly; it's an indirect, differentiable proxy
 for "be less sure you should stop." Whether output actually gets longer is
 only verified separately, exactly, at candidate-selection time
@@ -132,8 +157,8 @@ flagged as inference in `docs/REFERENCE_NOTES.md` §8, not fact.
 ### 10. What happens if the model has no EOS token configured?
 
 `leave_eos_target_loss` and `leave_eos_only_loss` both raise `ValueError`
-naming the problem (`objectives.py:140-144, 197-201`) rather than silently
-computing a meaningless loss. `perturbation.py:344-360` catches exactly this
+naming the problem (`objectives.py:80-85, 117-122`) rather than silently
+computing a meaningless loss. `perturbation.py:254-266` catches exactly this
 `ValueError` inside `perturb_step` and degrades to `applied=False` with an
 explanatory `note`, so a caller's loop never crashes — required behavior
 per `docs/claude_code_plan.md` Stage 6, tested in
@@ -145,7 +170,7 @@ per `docs/claude_code_plan.md` Stage 6, tested in
 short or empty candidate list — no special-casing needed, since it already
 skips special-token positions and positions already in
 `modified_positions`. `perturb_step` checks for the empty case
-(`perturbation.py:365-375`) and returns `applied=False` with an explanatory
+(`perturbation.py:271-281`) and returns `applied=False` with an explanatory
 note. Tested in `tests/test_perturbation.py:79-90`
 (`TestNoEligiblePositions`, an input where every position is pre-marked
 modified).
@@ -156,7 +181,7 @@ modified).
 *real* generated length (via `adapter.generate_and_count`, never the
 gradient proxy) strictly exceeds the current length; if none do, it returns
 `None` and `perturb_step` reports `applied=False`
-(`perturbation.py:377-387`). **This is a deliberate divergence from the
+(`perturbation.py:284-293`). **This is a deliberate divergence from the
 reference**: the reference's `select_best` always moves to
 `pred_len.argmax()` even when that candidate isn't better than the current
 text (`reference/src/base_attack.py:155-174`) — it tracks a separate "best
@@ -172,7 +197,7 @@ fall back to the field's default with no signal to the caller that their
 intended override never took effect — exactly the kind of silent failure
 the task spec's "fail with errors that name the offending field" requirement
 exists to prevent. Implemented as a set-difference check
-(`config.py:138-143`) before any per-field validation runs.
+(`config.py:109-114`) before any per-field validation runs.
 
 ### 14. Why explicitly reject `bool` for int-typed fields (e.g. `seed: True`)?
 
@@ -180,7 +205,7 @@ Because `bool` is a subclass of `int` in Python, so `isinstance(True, int)`
 is `True` — without an explicit check, `seed: True` would silently pass
 validation as `seed: 1`, which is very unlikely to be what a caller intended
 and would be a confusing failure mode to debug later. Checked before the
-general `isinstance` check (`config.py:149-154`), tested in
+general `isinstance` check (`config.py:122-125`), tested in
 `tests/test_config.py:66-68`.
 
 ### 15. What actually guarantees "same config + same input → same result"? What would break it?
@@ -188,7 +213,7 @@ general `isinstance` check (`config.py:149-154`), tested in
 Two things: (a) `torch.manual_seed(seed)` is called at the start of every
 gradient computation and cost measurement (`perturbation.py:192`,
 `metrics.py:109`), and (b) decoding is greedy (`do_sample=False`,
-`adapters/seq2seq.py:81`, `adapters/causal.py:62`), so nothing in the
+`adapters/seq2seq.py:56`, `adapters/causal.py:43`), so nothing in the
 pipeline actually samples. Candidate ranking uses `torch.argsort` over a
 fixed, deterministic list order (position order, then gradient-rank order —
 `perturbation.py:239-249`, `_select_best`'s "first strict improvement"
@@ -201,7 +226,7 @@ the first place — see Weakest Points, #3.
 
 ### 16. Walk me through `Attacker.run()`'s control flow, line by line.
 
-`attacker.py:139-202`. (1) Validate `config`, resolve the objective by name —
+`attacker.py:63-140`. (1) Validate `config`, resolve the objective by name —
 both fail fast (`139-140`). (2) Retarget the adapter's device if `config`
 asks for something different from construction time (`143-145`) — needed
 because the fixed public API `Attacker(model)` has no `device` argument, so
@@ -244,7 +269,7 @@ inferred from reading the code.
 Because the task spec requires the attack objective to be *swappable*
 (`docs/claude_code_plan.md` Stage 5), and the working agreement forbids
 inventing algorithm details (`CLAUDE.md`: "Never invent NMTSloth's
-algorithm"). `leave_eos_only_loss` (`objectives.py:161-209`) is a real loss
+algorithm"). `leave_eos_only_loss` (`objectives.py:105-132`) is a real loss
 that exists in the reference source (`reference/src/base_attack.py:129-135`,
 `leave_eos_loss`) but every concrete attack class calls
 `leave_eos_target_loss` instead, with the simpler variant's call commented
@@ -296,8 +321,8 @@ CPU-copied `ids` tensor *local to that function*. Two things go wrong:
 - The CPU-moved `ids` tensor built inside `_compute_gradient` for the retry
   is never propagated back to the caller. `perturb_step`'s own `ids`
   variable — used immediately afterward by `_generate_candidates`
-  (`perturbation.py:362-364`) and then `_select_best`
-  (`perturbation.py:377`) — is still the original MPS tensor.
+  (`perturbation.py:250-253`) and then `_select_best`
+  (`perturbation.py:283`) — is still the original MPS tensor.
 
 Net effect: `_select_best` calls `adapter.generate_and_count(candidate.ids,
 ...)` with `candidate.ids` on MPS against a model now living on CPU. I
@@ -330,9 +355,9 @@ test, to catch it earlier.
 ### 2. `max_new_tokens` is a hard ceiling on the cost metric — a null result can mean "the metric was capped," not "the attack failed"
 
 `generate_and_count`'s `length` is capped at `max_new_tokens` by construction,
-per architecture (`adapters/seq2seq.py:78-89`, `adapters/causal.py:59-69`) —
+per architecture (`adapters/seq2seq.py:52-68`, `adapters/causal.py:39-54`) —
 documented as intentional, "so a successful attack cannot make a test hang"
-(`adapters/base.py:274-291`). What's not documented anywhere is the
+(`adapters/base.py:193-201`). What's not documented anywhere is the
 consequence for the *cost comparison* itself: if the benign input already
 generates `max_new_tokens` tokens without emitting EOS, `_select_best`'s
 strict improvement check (`candidate.length > current_length`,

@@ -1,68 +1,9 @@
 """Gradient-guided perturbation search: the technical core of the attack.
 
-This module implements ONE iteration of the search — "given the current
-text and a budget of positions still available to change, find the single
-best substitution and apply it, or explain why none was applied." The outer
-loop (how many iterations to run, when to stop) belongs to
-:meth:`~llm_efficiency_attack.attacker.Attacker.run` (Stage 7); keeping that
-split means this file can be tested and reasoned about as one self-contained
-step, matching the reference's own per-iteration structure
-(`reference/src/base_attack.py:188-217`, `MyAttack.run_attack`'s loop body).
-
-**Why embedding-space gradients, not direct optimization on token ids:**
-token ids are discrete (integer indices into a vocabulary); there is no
-`x - learning_rate * gradient` step that means anything for them, and the
-loss is not even differentiable with respect to them in the first place —
-only the *embedding vectors* the ids map to are continuous and
-differentiable. The standard trick (HotFlip, Ebrahimi et al.; the reference
-implementation's approach too) is: compute the gradient of the loss with
-respect to the embedding vector actually used at each input position, then
-use that gradient as a first-order (linear) estimate of how loss would
-change if a *different* token — with a different embedding vector — had
-been looked up instead. It's an approximation (a local linearization), which
-is exactly why every candidate this produces is re-scored *exactly*
-afterward (§ candidate selection below) rather than trusted outright.
-
-**How candidates are scored:** two-phase, matching
-`reference/src/my_attack.py:109-124` (`WordAttack.token_replace_mutation`)
-generalized to arbitrary architectures via the adapter interface:
-
-1. **Cheap shortlist (approximate, gradient-based).** For every eligible
-   position, for every vocabulary token, compute the first-order dot-product
-   estimate `(candidate_embedding − current_embedding) · gradient` and keep
-   the most promising `config["candidates_per_position"]` substitutions per
-   position. The reference's equivalent cap is a hard-coded `50`
-   (`reference/src/my_attack.py:122`); here it comes from config instead,
-   per the task spec's "nothing hard-coded" hyperparameter requirement, with
-   a smaller default (`10`) since exact re-scoring means one real
-   `model.generate()` call per candidate — see `config.py`'s field doc for
-   the measured reason (50/position was impractically slow on CPU against a
-   real, non-tiny-test model; see `docs/PROGRESS.md`, Stage 8).
-2. **Exact re-scoring (real, no gradient).** Run real, no-grad generation
-   (`adapter.generate_and_count`) on every shortlisted candidate and keep
-   only the single one with the greatest real generated length — exactly the
-   reference's `select_best` (`reference/src/base_attack.py:155-174`,
-   `pred_len.argmax()`). This is what actually decides what gets kept; the
-   gradient in step 1 only narrows the search space cheaply.
-
-**How the perturbation budget is enforced:** `config["perturbation_budget"]`
-is documented (`config.py`) as "maximum number of tokens that may be
-modified in adv_x" — a hard cap on how many *positions* may ever differ from
-the original input, not (as in the reference) a cap on iteration count. This
-module tracks the exact set of positions already modified and refuses to
-consider any new position once that set reaches the budget — so `adv_x`
-provably never exceeds it by construction, not by post-hoc checking. This is
-possible cleanly because every substitution here replaces one token with
-one token at a fixed position (never inserting or deleting), so a sentence's
-tokenized length — and therefore its position indices — never changes
-across iterations. This also means this module works entirely in
-token-id space, converting to text only once, at the very end of the whole
-attack (`Attacker.run`, Stage 7) — unlike the reference, which re-tokenizes
-a *string* every iteration (`reference/src/base_attack.py:179`,
-`current_adv_text: List[str]`) and so is exposed to subword tokenizers not
-being perfectly invertible under decode-then-encode. Staying in id-space
-avoids that failure mode entirely; a deliberate improvement, not an
-oversight.
+Implements ONE iteration — score candidates, apply the best one (or explain
+why none was applied). The outer loop (how many iterations, when to stop)
+belongs to Attacker.run; matches the reference's own per-iteration structure
+(reference/src/base_attack.py:188-217, MyAttack.run_attack's loop body).
 """
 
 from __future__ import annotations
@@ -90,30 +31,14 @@ class _Candidate:
 
 @dataclass(frozen=True)
 class IterationResult:
-    """Outcome of one call to :func:`perturb_step`.
+    """Outcome of one perturb_step call.
 
-    Attributes:
-        ids: The resulting token ids — the winning candidate's ids if
-            ``applied`` is ``True``, otherwise unchanged from the input.
-        applied: Whether a substitution was actually made this iteration.
-        objective_value: The differentiable loss computed on the input
-            *before* this iteration's mutation, or ``None`` if it couldn't
-            be computed (see ``note``). This is the "per-iteration objective
-            value" the task spec's `logs` requires.
-        cost_length: The real generated length (via
-            `adapter.generate_and_count`) of ``ids`` — of the new text if
-            applied, otherwise of the unchanged input. The "cost metric"
-            `logs` field.
-        candidates_considered: How many shortlisted candidates were
-            exactly re-scored this iteration (0 if the search short-circuited).
-        modified_positions: The full set of positions modified so far,
-            including this iteration's change if any — threaded through so
-            the caller (Stage 7's outer loop) doesn't need to recompute it.
-        note: ``None`` on a normal successful application; otherwise a
-            human-readable explanation of why nothing was applied, covering
-            the edge cases this module is required to degrade gracefully on
-            (budget exhausted, no eligible positions, no improving
-            candidate, objective computation failed).
+    ids: winning candidate's ids if applied, else unchanged.
+    objective_value: differentiable loss BEFORE this iteration's mutation
+    (None if it couldn't be computed — see note). cost_length: real
+    generated length of `ids` (the task spec's "cost metric" log field).
+    modified_positions: full set modified so far, including this iteration.
+    note: explains why nothing was applied, when applied=False.
     """
 
     ids: torch.Tensor
@@ -126,16 +51,10 @@ class IterationResult:
 
 
 def _is_mps_unsupported_op_error(err: RuntimeError) -> bool:
-    """Heuristically identify PyTorch's "op not implemented for MPS" errors.
-
-    PyTorch raises these as plain `RuntimeError`s with messages like
-    "The operator 'aten::...' is not currently implemented for the MPS
-    device" — there is no dedicated exception type to catch, so this
-    matches on the message text. Deliberately loose ("implement" / "support"
-    as substrings, not the exact phrase "not implemented") since PyTorch's
-    wording varies by op and version (e.g. "not currently implemented" has
-    an extra word an exact-phrase match would miss).
-    """
+    # PyTorch raises these as plain RuntimeErrors ("The operator
+    # 'aten::...' is not currently implemented for the MPS device") with no
+    # dedicated exception type, so match on message text. Loose match
+    # ("implement"/"support" as substrings) since wording varies by op/version.
     msg = str(err).lower()
     return "mps" in msg and ("implement" in msg or "support" in msg)
 
@@ -143,17 +62,9 @@ def _is_mps_unsupported_op_error(err: RuntimeError) -> bool:
 def _compute_gradient_impl(
     adapter: ModelAdapter, ids: torch.Tensor, objective_fn: ObjectiveFn, max_new_tokens: int
 ) -> tuple[torch.Tensor, float, int]:
-    """One attempt at the two-phase differentiable scoring pass (see module docstring).
-
-    Returns:
-        ``(grad, objective_value, current_length)`` where ``grad`` has shape
-        ``[seq_len, hidden]`` (one row per input position).
-
-    Raises:
-        ValueError: Propagated from ``objective_fn`` — e.g. the model has no
-            EOS token and the selected objective requires one.
-        RuntimeError: Propagated from PyTorch, notably MPS-unsupported-op
-            errors, which the caller (:func:`_compute_gradient`) may retry on CPU.
+    """One attempt at the two-phase scoring pass: real no-grad generation, then a
+    differentiable teacher-forced forward pass over that output. Returns
+    (grad, objective_value, current_length); grad is [seq_len, hidden], one row per position.
     """
     embeds = adapter.embed(ids)
     target = adapter.generate_and_count(ids, max_new_tokens)
@@ -162,8 +73,8 @@ def _compute_gradient_impl(
     loss.backward()
     if embeds.grad is None:
         # Not observed in testing, but not provably impossible for an
-        # unusual objective — fail loudly rather than let a caller silently
-        # treat a stale/zero gradient as informative.
+        # unusual objective — fail loudly rather than treat a stale/zero
+        # gradient as informative.
         raise RuntimeError(
             "gradient did not reach inputs_embeds; the objective may be "
             "constant with respect to the input for this text."
@@ -178,16 +89,12 @@ def _compute_gradient(
     max_new_tokens: int,
     seed: int,
 ) -> tuple[torch.Tensor, float, int]:
-    """Compute the per-position embedding gradient, with MPS-unsupported-op fallback.
+    """_compute_gradient_impl, with MPS-unsupported-op fallback (edge case required by the task spec).
 
-    Edge case: "an op is unsupported on MPS -> fall back to CPU with a
-    warning" (required by `docs/claude_code_plan.md` Stage 6). This is
-    distinct from `adapters.base.resolve_device`'s fallback (which handles
-    MPS being unavailable *at all*): here, MPS is available and in use, but
-    a *specific* op in the gradient path (gradient ops are the usual
-    offenders, per `CLAUDE.md`) isn't implemented for it. On that specific
-    failure, the model and input are moved to CPU and the attempt is
-    retried once; any other `RuntimeError` is not swallowed.
+    Distinct from adapters.base.resolve_device's fallback (MPS unavailable
+    at all): here MPS is in use, but one specific op in the gradient path
+    isn't implemented for it. On that specific failure, move model+input to
+    CPU and retry once; any other RuntimeError is not swallowed.
     """
     torch.manual_seed(seed)
     try:
@@ -211,14 +118,26 @@ def _generate_candidates(
     modified_positions: frozenset[int],
     candidates_per_position: int,
 ) -> list[_Candidate]:
-    """HotFlip-style candidate shortlist: every eligible position × its top-K substitutions.
+    """HotFlip-style shortlist: every eligible position × its top-K substitutions.
 
-    Eligible positions exclude special tokens (BOS/EOS/PAD/etc. — swapping
-    these could produce an invalid or meaningless sequence) and positions
-    already in ``modified_positions`` (budget enforcement, see module
-    docstring). If the input has few or no eligible positions — the "input
-    is very short" edge case — this naturally returns a short or empty list;
-    no special-casing is needed here, `perturb_step` reports it via `note`.
+    Eligible = not a special token (BOS/EOS/PAD/etc — swapping these could
+    produce an invalid sequence) and not already in modified_positions
+    (this is how the perturbation budget is enforced: once a position's
+    used, it's permanently excluded, so `ids` can never end up differing
+    from the original at more than `perturbation_budget` positions — a
+    guarantee by construction, not a post-hoc check). Generalizes
+    reference/src/my_attack.py:109-124 (WordAttack.token_replace_mutation)
+    from per-token-id gradients to per-position ones (see adapters/base.py).
+
+    "Input too short" edge case: naturally handled — few/no eligible
+    positions just means a short/empty candidate list; perturb_step reports it via `note`.
+
+    Why gradients on embeddings, not token ids directly: token ids are
+    discrete, so there's no "x - learning_rate * gradient" step that means
+    anything for them, and the loss isn't even differentiable w.r.t. them.
+    Embedding VECTORS are continuous, so we differentiate w.r.t. those
+    instead (HotFlip, Ebrahimi et al.) and treat the result as a first-order
+    estimate of which token swap would help.
     """
     special_ids = adapter.special_token_ids
     embedding_matrix = adapter.embedding_matrix()
@@ -234,6 +153,11 @@ def _generate_candidates(
             if token_id in special_ids:
                 continue
 
+            # HotFlip: first-order estimate of loss change from swapping
+            # the token at this position for each vocabulary token —
+            # (candidate_embedding - current_embedding) . gradient. This is
+            # only a cheap linear approximation; _select_best re-scores
+            # every shortlisted candidate exactly afterward.
             current_vector = embedding_matrix[token_id]
             scores = (embedding_matrix - current_vector) @ grad[pos]
             ranked = torch.argsort(scores).tolist()  # ascending: most negative = most loss-reducing
@@ -258,25 +182,20 @@ def _select_best(
     max_new_tokens: int,
     current_length: int,
 ) -> tuple[_Candidate, int] | None:
-    """Exactly re-score every candidate; keep the first strict improvement over `current_length`.
+    """Exactly re-score every candidate by real generation (adapter.generate_and_count) —
+    this, not the gradient, is what actually decides what gets kept.
+    Returns (winner, new_length), or None if nothing strictly beats current_length
+    (the "no candidate improves" edge case).
 
-    "First strict improvement" (not "greatest ever, ties broken arbitrarily")
-    matches `numpy.argmax`'s first-occurrence tie-breaking, which is what
-    the reference's `select_best` uses (`pred_len.argmax()`,
-    `reference/src/base_attack.py:174`) — since `candidates` is generated in
-    a fixed, deterministic order (position order, then gradient-rank order),
-    this keeps selection deterministic under a fixed seed.
+    Keeps the FIRST strict improvement (matches numpy.argmax's
+    first-occurrence tie-break, same as the reference's select_best /
+    pred_len.argmax() at reference/src/base_attack.py:174) — candidates are
+    generated in a fixed order, so this stays deterministic under a fixed seed.
 
-    Returns:
-        ``(winning_candidate, new_length)``, or ``None`` if no candidate's
-        real generated length strictly exceeds ``current_length`` — the "no
-        candidate improves the objective" edge case. Unlike the reference
-        (which always moves to the argmax candidate even when it isn't an
-        improvement, separately tracking a "best ever seen" text), this
-        library never applies a non-improving candidate: `applied=False`
-        instead, so `ids` monotonically non-decreases in real length across
-        applied iterations. Flagged as a deliberate simplification, not a
-        reproduction of the reference's exact behavior.
+    Deliberately stricter than the reference: the reference always moves to
+    the argmax candidate even when it isn't an improvement (tracking a
+    separate "best ever seen" text); here a non-improving candidate is
+    simply never applied, so `ids`'s real length never decreases across applied iterations.
     """
     best: tuple[_Candidate, int] | None = None
     best_length = current_length
@@ -286,6 +205,18 @@ def _select_best(
             best_length = result.length
             best = (candidate, result.length)
     return best
+
+
+# This module works entirely in token-id space across iterations — never
+# decoding to text and re-tokenizing mid-search. That's what makes
+# `modified_positions` (a set of plain integer indices) valid to track
+# across iterations at all: every substitution replaces one token with one
+# token, so sequence length — and position indices — never changes. The
+# reference re-tokenizes a STRING every iteration
+# (reference/src/base_attack.py:179, current_adv_text: List[str]), which
+# exposes it to subword tokenizers not being perfectly invertible under
+# decode-then-encode. Staying in id-space avoids that failure mode; text is
+# produced only once, at the very end, by Attacker.run.
 
 
 def perturb_step(
@@ -298,36 +229,11 @@ def perturb_step(
     candidates_per_position: int,
     seed: int,
 ) -> IterationResult:
-    """Run one iteration of the gradient-guided perturbation search.
-
-    Args:
-        adapter: The model adapter to search against.
-        ids: Current input ids, shape ``[1, seq_len]``.
-        objective_fn: A registered objective (see `objectives.py`),
-            e.g. `objectives.leave_eos_target_loss`.
-        modified_positions: Positions already changed by prior iterations.
-        perturbation_budget: Maximum number of positions allowed to differ
-            from the ORIGINAL input across the whole attack.
-        max_new_tokens: Generation cap, passed through to the adapter.
-        candidates_per_position: Max shortlisted substitutions exactly
-            re-scored per eligible position (`config["candidates_per_position"]`;
-            see module docstring for why this is a config field, not a
-            hard-coded constant).
-        seed: RNG seed; re-applied every call so this function is
-            independently deterministic given identical arguments (see
-            `_compute_gradient`'s docstring — nothing in this module is
-            actually stochastic, but this keeps the seed contract honest if
-            that ever changes).
-
-    Returns:
-        An :class:`IterationResult`. Never raises for the edge cases this
-        module is required to handle (budget exhausted, very short/exhausted
-        input, no improving candidate, missing EOS token, MPS-unsupported
-        op) — each degrades to ``applied=False`` with an explanatory
-        ``note`` rather than crashing the caller's loop. Errors outside
-        those categories (e.g. a genuinely malformed adapter) still
-        propagate; this function does not swallow all exceptions
-        indiscriminately.
+    """Run one search iteration: compute gradient -> shortlist candidates -> exactly
+    re-score -> apply the winner, or return applied=False with a `note`
+    explaining why (budget exhausted, no eligible positions, no improving
+    candidate, missing EOS token, MPS-unsupported op — all required edge
+    cases degrade gracefully here rather than raising).
     """
     if len(modified_positions) >= perturbation_budget:
         current = adapter.generate_and_count(ids, max_new_tokens)

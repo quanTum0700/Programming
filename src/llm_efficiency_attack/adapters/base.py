@@ -1,46 +1,10 @@
 """Abstract model adapter: the ONLY interface the attack core is allowed to use.
 
-Every model-specific assumption identified in ``docs/REFERENCE_NOTES.md`` §7
-(embedding matrix access, EOS/pad token ids, encoder-decoder-vs-causal
-generation internals, the tokenizer's special-token API) is absorbed here.
-Nothing outside `adapters/` may import `torch.nn`, inspect `model.config`, or
-call `model.generate()` / `model.forward()` directly — if a later stage needs
-a new capability from the model, it is added as a method on this interface,
-implemented per architecture, not special-cased in the core attack loop.
-
-Design decisions worth flagging to a reviewer up front:
-
-1. **Why an explicit "forward from embeddings" method, and not just reusing
-   the reference's approach of reading `.grad` off the shared embedding
-   parameter after a normal `forward(input_ids=...)` call:** that *does*
-   work (the reference does exactly this — `src/base_attack.py:22,202` in
-   the cloned reference repo) but only gives you gradient aggregated *per
-   token id*, summed across every position that token happens to occupy in
-   the sentence (`nn.Embedding`'s backward sums contributions from repeated
-   indices). If a word appears twice, you cannot tell the two occurrences'
-   gradients apart. Passing a dedicated `inputs_embeds` leaf tensor gives a
-   gradient of shape `[seq_len, hidden]` — one vector *per position* — which
-   is strictly more informative and is what Stage 6's candidate scoring
-   needs. This is a deliberate improvement over the reference, not an
-   oversight; flagged per the working agreement's "flag discrepancies,
-   don't silently reconcile" rule.
-
-2. **Why a single teacher-forced forward pass, not a differentiable
-   re-implementation of `generate()`:** the reference's `translate()`
-   (`reference/src/TranslateAPI.py`) is a hand-modified copy of an old
-   `transformers` internal `generate()` that deliberately avoids
-   `torch.no_grad()`, so it can backprop through the full beam-search decode.
-   In the `transformers==4.44.2` version pinned for this project,
-   `GenerationMixin.generate` is decorated `@torch.no_grad()` (verified by
-   inspecting its source), so gradients cannot flow through it, and
-   reimplementing beam search generically across both architectures is out
-   of scope for a job-application-sized deliverable. Instead: run the real,
-   no-grad `generate()` once to get the model's actual output sequence, then
-   do ONE differentiable forward pass that teacher-forces that same sequence
-   and reads off per-step logits. This trades "gradient through the literal
-   decoding process" for "gradient through a forward pass reproducing that
-   process's outputs" — a real simplification versus the reference, and the
-   reason Stage 6 must document it again when it explains the loss.
+Absorbs every model-specific assumption from docs/REFERENCE_NOTES.md §7
+(embedding access, EOS/pad ids, encoder-decoder-vs-causal generation,
+tokenizer special tokens). Nothing outside adapters/ may import torch.nn,
+inspect model.config, or call model.generate()/forward() directly — a new
+capability goes on this interface, implemented per architecture.
 """
 
 from __future__ import annotations
@@ -56,18 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_device(requested: str) -> torch.device:
-    """Resolve a requested device string, falling back to CPU when needed.
-
-    Args:
-        requested: ``"cpu"`` or ``"mps"`` (already validated by
-            :func:`llm_efficiency_attack.config.validate_config`).
-
-    Returns:
-        A ``torch.device``. Falls back to CPU with a logged warning if
-        ``"mps"`` was requested but is not available on this machine — per
-        the hard requirement in ``CLAUDE.md`` that MPS unavailability must
-        never crash the run.
-    """
+    """Resolve "cpu"/"mps" to a torch.device, falling back to CPU (with a warning) if MPS is unavailable."""
     if requested == "mps" and not torch.backends.mps.is_available():
         warnings.warn(
             "device='mps' was requested but MPS is not available on this "
@@ -81,18 +34,13 @@ def resolve_device(requested: str) -> torch.device:
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """Result of a real (no-gradient) generation call.
+    """Result of one real (no-gradient) generation call.
 
-    Attributes:
-        sequence_ids: The full output tensor as returned by
-            ``model.generate()``, shape ``[1, seq_len]``. For causal LMs
-            this includes the prompt tokens; for seq2seq it does not — see
-            each adapter's ``generate_and_count`` docstring.
-        generated_ids: Just the newly generated content, with the prompt
-            echo (causal LMs) and the leading decoder-start token (seq2seq)
-            stripped, so callers get a consistent "what did the model
-            actually produce" tensor regardless of architecture.
-        length: ``generated_ids.shape[-1]`` — the cost-metric primitive.
+    sequence_ids: raw model.generate() output (includes the prompt for
+    causal LMs, not for seq2seq). generated_ids: just the new content,
+    prompt echo / decoder-start token already stripped, so callers get a
+    consistent "what did the model produce" tensor either way. length:
+    generated_ids.shape[-1] — the cost-metric primitive.
     """
 
     sequence_ids: torch.Tensor
@@ -101,29 +49,12 @@ class GenerationResult:
 
 
 class ModelAdapter(ABC):
-    """Abstract interface absorbing every model/tokenizer-specific detail.
-
-    Concrete subclasses (:class:`~llm_efficiency_attack.adapters.seq2seq.Seq2SeqAdapter`,
-    :class:`~llm_efficiency_attack.adapters.causal.CausalAdapter`) implement
-    the two abstract methods, ``forward_from_embeddings`` and
-    ``generate_and_count``, because those are the two places where seq2seq
-    (encoder-decoder) and causal (decoder-only) generation genuinely differ.
-    Everything else (embedding lookup, tokenizer access, special-token ids)
-    is identical across HF architectures and is implemented once, here.
+    """Everything else (encode/decode/embed/special tokens) is identical across HF architectures and
+    lives here; only `forward_from_embeddings` and `generate_and_count` are genuinely
+    architecture-specific, so those are the two abstract methods subclasses implement.
     """
 
     def __init__(self, model: torch.nn.Module, tokenizer: object, device: str) -> None:
-        """Wrap a Hugging Face model + tokenizer pair.
-
-        Args:
-            model: A loaded `transformers.PreTrainedModel`.
-            tokenizer: Its matching `transformers.PreTrainedTokenizerBase`.
-            device: ``"cpu"`` or ``"mps"``; resolved via :func:`resolve_device`.
-
-        Raises:
-            ValueError: If the model exposes no input embedding matrix —
-                the attack has no gradient surface to work with without one.
-        """
         self._device = resolve_device(device)
         self._model = model.to(self._device)
         self._model.eval()  # disable dropout: required for determinism given a fixed seed
@@ -137,64 +68,44 @@ class ModelAdapter(ABC):
                 "one as the gradient surface for candidate scoring."
             )
 
-        # This is a white-box attack that only ever needs to READ gradients
-        # (into a standalone `inputs_embeds` leaf tensor via `embed()`), never
-        # to update the model. Model parameters have `requires_grad=True` by
-        # default from `from_pretrained`; left alone, every `backward()` call
-        # in the perturbation search would also populate `.grad` on every
-        # transformer weight (wasted memory and compute, and — since PyTorch
-        # accumulates rather than overwrites gradients — it would keep
-        # growing across iterations unless something remembered to call
-        # `model.zero_grad()` every time). Freezing once here is simpler and
-        # removes the failure mode entirely rather than relying on every
-        # caller remembering to zero grads.
+        # This attack only ever needs to READ gradients (into a standalone
+        # `embed()` leaf tensor), never to update the model. Model params
+        # require_grad=True by default; left alone, every backward() call
+        # would also accumulate .grad on every transformer weight (wasted
+        # memory, and unboundedly growing since PyTorch accumulates rather
+        # than overwrites). Freezing once here removes that failure mode
+        # instead of relying on callers to zero_grad() every iteration.
         for param in self._model.parameters():
             param.requires_grad_(False)
 
     def to(self, device: str) -> None:
         """Move the wrapped model to a (possibly new) device, in place.
 
-        Exists because the required public API is `Attacker(model)` — no
-        `device` argument — so `Attacker.__init__` cannot know the target
-        device; only `Attacker.run(x, config)` does, once `config` arrives.
-        Rather than have `attacker.py` reach into `ModelAdapter`'s private
-        `_device`/`_model` state directly (which would break the "only the
-        adapter touches model internals" boundary this layer exists to
-        enforce), the adapter exposes this one method to retarget itself.
-
-        Args:
-            device: ``"cpu"`` or ``"mps"``, resolved via :func:`resolve_device`
-                (so an unavailable MPS request still falls back to CPU with
-                a warning here, exactly as at construction time).
+        Exists because `Attacker(model)` has no `device` arg — only
+        `run(x, config)` knows the target device — so `attacker.py`
+        retargets via this method instead of poking `_device`/`_model` directly.
         """
         self._device = resolve_device(device)
         self._model = self._model.to(self._device)
 
     @property
     def model(self) -> torch.nn.Module:
-        """The wrapped Hugging Face model."""
         return self._model
 
     @property
     def tokenizer(self) -> object:
-        """The wrapped tokenizer."""
         return self._tokenizer
 
     @property
     def device(self) -> torch.device:
-        """The resolved compute device (never ``"mps"`` if unavailable)."""
         return self._device
 
     @property
     def eos_token_id(self) -> int | None:
-        """The model's end-of-sequence token id, or ``None`` if it has none.
-
-        Some HF configs expose a list of eos ids (multiple valid stop
-        tokens); the reference implementation assumes a single id, and so
-        do we — the first entry is used, logged at debug level so this
-        silent narrowing is at least traceable.
-        """
         eos = self._model.config.eos_token_id
+        # Some HF configs expose a list of eos ids; the reference assumes a
+        # single id and so do we — take the first, logged since it's a
+        # silent narrowing.
         if isinstance(eos, (list, tuple)):
             logger.debug("model exposes multiple eos_token_id values %r, using the first", eos)
             return eos[0] if eos else None
@@ -202,7 +113,6 @@ class ModelAdapter(ABC):
 
     @property
     def pad_token_id(self) -> int | None:
-        """The model's pad token id, or ``None`` if it has none."""
         return self._model.config.pad_token_id
 
     @property
@@ -211,36 +121,43 @@ class ModelAdapter(ABC):
         return frozenset(self._tokenizer.all_special_ids)
 
     def embedding_matrix(self) -> torch.nn.Parameter:
-        """The model's input embedding weight matrix, shape ``[vocab_size, hidden]``."""
+        """Shape [vocab_size, hidden]."""
         return self._model.get_input_embeddings().weight
 
     def encode(self, text: str) -> torch.Tensor:
-        """Tokenize text into an input id tensor of shape ``[1, seq_len]`` on this adapter's device."""
+        """Tokenize to an id tensor of shape [1, seq_len] on this adapter's device."""
         return self._tokenizer(text, return_tensors="pt").input_ids.to(self._device)
 
     def decode(self, ids: torch.Tensor) -> str:
-        """Decode a 1-D or ``[1, seq_len]`` id tensor back to text, dropping special tokens."""
+        """Decode ids back to text, dropping special tokens."""
         if ids.dim() == 2:
             ids = ids[0]
         return self._tokenizer.decode(ids, skip_special_tokens=True)
 
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Look up embeddings for ``input_ids`` as a fresh, gradient-tracked leaf tensor.
-
-        Deliberately detached and cloned from the embedding matrix (see the
-        module docstring, point 1): the returned tensor's ``.grad`` after a
-        later ``backward()`` gives one gradient vector per *position* in
-        ``input_ids``, not one per vocabulary row.
-
-        Args:
-            input_ids: Shape ``[1, seq_len]``.
-
-        Returns:
-            A leaf tensor of shape ``[1, seq_len, hidden]`` with
-            ``requires_grad=True``.
-        """
+        """Look up embeddings for input_ids as a fresh, gradient-tracked leaf tensor, shape [1, seq_len, hidden]."""
+        # A dedicated input tensor, rather than the reference's approach of
+        # reading .grad off the shared embedding parameter after a plain
+        # forward(input_ids=...) call (reference/src/base_attack.py:22,202).
+        # That approach yields gradient aggregated PER TOKEN ID — summed
+        # across every position the token occupies, since nn.Embedding's
+        # backward sums repeated-index contributions — so a repeated word's
+        # occurrences become indistinguishable. On a tied-embedding model it
+        # is also contaminated: measured on t5-small, whose encoder, decoder
+        # and lm_head share one matrix, only ~31% of the gradient magnitude
+        # on the sentence's rows comes from the encoder input path. This
+        # tensor gives one clean gradient vector PER POSITION, which is what
+        # candidate scoring in perturbation.py indexes (grad[pos]).
+        #
+        # No .detach()/.clone() here: __init__ froze every model parameter,
+        # so this output is already a non-grad-tracking leaf and both calls
+        # were verified to be exact no-ops (bit-identical embeds.grad on
+        # t5-small and tiny-random-gpt2). This does couple embed() to that
+        # freeze — unfreeze the model and embeds.grad goes None, which
+        # perturbation.py:74 turns into a loud RuntimeError rather than a
+        # silent wrong answer.
         weight = self.embedding_matrix()
-        embeds = torch.nn.functional.embedding(input_ids, weight).detach().clone()
+        embeds = torch.nn.functional.embedding(input_ids, weight)
         embeds.requires_grad_(True)
         return embeds
 
@@ -248,44 +165,37 @@ class ModelAdapter(ABC):
     def forward_from_embeddings(
         self, inputs_embeds: torch.Tensor, target_ids: torch.Tensor
     ) -> torch.Tensor:
-        """Differentiable forward pass: score ``target_ids`` given a perturbable prefix.
+        """Differentiable forward pass: score target_ids given a perturbable prefix.
 
-        This is the "forward pass that accepts embeddings directly" the
-        adapter interface exists to provide — it is the only place gradients
-        can flow back to ``inputs_embeds`` (and, from there, tell us how
-        substituting a token at a given position would change the loss;
-        see :meth:`embed`).
+        inputs_embeds: [1, src_len, hidden], from embed(). target_ids: the
+        sequence to teacher-force and score, [1, tgt_len] — in practice
+        generate_and_count's real output on the same input, run first
+        under no-grad. Returns logits [1, tgt_len, vocab_size] aligned 1:1
+        with target_ids: position i is the model's predicted distribution
+        for target_ids[..., i].
 
-        Args:
-            inputs_embeds: The perturbable input's embeddings, shape
-                ``[1, src_len, hidden]``, typically produced by :meth:`embed`.
-            target_ids: The sequence to teacher-force and score against,
-                shape ``[1, tgt_len]`` — in practice the real output of
-                :meth:`generate_and_count` on the same input, run first
-                under no-grad. Not itself perturbed or gradient-tracked.
-
-        Returns:
-            Per-step logits aligned 1:1 with ``target_ids``, shape
-            ``[1, tgt_len, vocab_size]``: position ``i`` is the model's
-            predicted distribution for ``target_ids[..., i]``.
+        This is the one place gradients can flow back to inputs_embeds.
+        Why a single teacher-forced forward pass rather than a
+        differentiable re-implementation of generate() (which is what the
+        reference's TranslateAPI.py does, backprop-ing through its own
+        beam-search copy): in transformers==4.44.2,
+        `GenerationMixin.generate` is `@torch.no_grad()`-decorated (checked
+        by reading its source), so gradients cannot flow through it, and
+        reimplementing beam search generically for both architectures is
+        out of scope here. Instead: run real no-grad generate() once, then
+        ONE differentiable forward pass teacher-forcing that same output.
+        Trades "gradient through the literal decode" for "gradient through
+        a forward pass reproducing its outputs" — a real simplification,
+        not a hidden one.
         """
 
     @abstractmethod
     def generate_and_count(self, input_ids: torch.Tensor, max_new_tokens: int) -> GenerationResult:
-        """Run real (no-gradient) generation and report its length.
+        """Run real (no-gradient) generation; the cost-metric primitive metrics.py builds on.
 
-        This is the cost-metric primitive: :mod:`llm_efficiency_attack.metrics`
-        (Stage 4) builds the before/after comparison on top of the ``length``
-        field this returns.
-
-        Args:
-            input_ids: Shape ``[1, seq_len]``, from :meth:`encode`.
-            max_new_tokens: Passed through to ``model.generate()`` as a hard
-                cap, so a successful attack cannot make a test hang.
-
-        Returns:
-            A :class:`GenerationResult` with the prompt echo (causal LMs) or
-            leading decoder-start token (seq2seq) already stripped from
-            ``generated_ids``, so ``length`` means "how much new content did
-            the model produce" consistently across architectures.
+        input_ids: [1, seq_len], from encode(). max_new_tokens: hard cap
+        passed to model.generate(). Returns a GenerationResult with the
+        prompt echo (causal) or decoder-start token (seq2seq) already
+        stripped from generated_ids, so `length` means "new content
+        produced" consistently across architectures.
         """

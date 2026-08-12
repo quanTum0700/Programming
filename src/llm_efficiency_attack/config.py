@@ -1,11 +1,4 @@
-"""Configuration schema and validation for the efficiency attack.
-
-Every hyperparameter the attack needs comes from a single JSON-serializable
-``dict`` (the task spec's `config` argument to :meth:`Attacker.run`). Nothing
-in the library may hard-code a value that belongs here. This module is the
-single place that knows the schema, the defaults, and the validation rules;
-everything else just reads an already-validated config.
-"""
+"""Config schema and validation. Single source of truth for hyperparameters."""
 
 from __future__ import annotations
 
@@ -19,17 +12,12 @@ _ALLOWED_DEVICES = ("cpu", "mps")
 
 
 class ConfigError(ValueError):
-    """Raised when a config field is missing, the wrong type, or out of range.
-
-    The message always names the offending field and the reason, so a
-    reviewer (or a caller debugging a bad config) never has to guess which
-    key was wrong.
-    """
+    """Bad config field: message names the field and the reason."""
 
 
 @dataclass(frozen=True)
 class _FieldSpec:
-    """Describes one config field: its type, default, and validation rule."""
+    """One config field: its type, default, and validation rule."""
 
     type_: type
     default: Any
@@ -38,6 +26,7 @@ class _FieldSpec:
 
 
 def _positive_int(name: str) -> Callable[[Any], None]:
+    # Returns a validator closure so CONFIG_SCHEMA can reuse this check by name.
     def _check(value: Any) -> None:
         if value <= 0:
             raise ConfigError(f"config[{name!r}] must be > 0, got {value!r}")
@@ -55,11 +44,9 @@ def _one_of(name: str, choices: tuple[Any, ...]) -> Callable[[Any], None]:
     return _check
 
 
-# Field name -> spec. This is the single source of truth for the schema.
-# Stage 5 (objectives.py) and Stage 6 (perturbation.py) register the valid
-# `objective` names into the objectives registry; this module only checks
-# that `objective` is a non-empty string, not that it names a real objective,
-# to avoid a circular import between config.py and objectives.py.
+# `objective` is only checked here as "must be a non-empty string" — the
+# actual name lookup happens in objectives.py's registry, to avoid a
+# circular import between the two modules.
 CONFIG_SCHEMA: dict[str, _FieldSpec] = {
     "seed": _FieldSpec(
         type_=int,
@@ -99,38 +86,22 @@ CONFIG_SCHEMA: dict[str, _FieldSpec] = {
         type_=int,
         default=10,
         validator=_positive_int("candidates_per_position"),
-        doc=(
-            "Max HotFlip-shortlisted substitutions exactly re-scored per "
-            "eligible position, per iteration. The reference implementation "
-            "uses 50 (reference/src/my_attack.py:122); the default here is "
-            "smaller because exact re-scoring means one real model.generate() "
-            "call per candidate, and 50 per position is impractical on CPU "
-            "for real (non-tiny-test) models — see docs/PROGRESS.md, Stage 8."
-        ),
+        # Reference hard-codes 50 (reference/src/my_attack.py:122). Made
+        # configurable per CLAUDE.md's "nothing hard-coded" rule; default
+        # lowered to 10 because each candidate costs one real
+        # model.generate() call, and 50/position was too slow on CPU
+        # against a real model (see docs/PROGRESS.md, Stage 8).
+        doc="Max candidates exactly re-scored per position, per iteration.",
     ),
 }
 
 
 def validate_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Validate a user-supplied config dict and fill in defaults.
+    """Validate config against CONFIG_SCHEMA and fill in defaults.
 
-    Args:
-        config: A JSON-serializable dict of hyperparameters. Any field in
-            :data:`CONFIG_SCHEMA` may be omitted, in which case its default
-            is used. Unknown keys are rejected rather than silently ignored,
-            since a typo'd key would otherwise fall back to a default
-            without the caller ever finding out.
-
-    Returns:
-        A new dict containing every field in :data:`CONFIG_SCHEMA`, with
-        defaults filled in for anything the caller omitted. This is the
-        "effective config" that gets echoed back into ``logs`` so a reviewer
-        can reconstruct exactly what ran.
-
-    Raises:
-        ConfigError: If a field has the wrong type, fails its validation
-            rule, or if ``config`` contains a key not in the schema. The
-            error message always names the offending field and the reason.
+    Rejects unknown keys (a typo'd key should never silently fall back to
+    a default) and returns a new dict with every field present — the
+    "effective config" echoed back into `logs`.
     """
     if not isinstance(config, dict):
         raise ConfigError(f"config must be a dict, got {type(config).__name__}")

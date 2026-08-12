@@ -1,10 +1,8 @@
 """Factory: pick the right adapter for an arbitrary Hugging Face model.
 
-This is the one function that makes the library model-agnostic in practice —
-`Attacker.__init__` calls this and nothing else to go from "a model object"
-to "something the attack core can use." Supporting a new architecture family
-means adding one adapter class and one branch here; the attack core
-(`attacker.py`, and later `objectives.py`/`perturbation.py`) never changes.
+The one function that makes the library model-agnostic in practice: a new
+architecture family needs one adapter class + one branch here; the attack
+core never changes.
 """
 
 from __future__ import annotations
@@ -19,25 +17,10 @@ class UnsupportedModelError(TypeError):
 
 
 def build_adapter(model: object, tokenizer: object, device: str) -> ModelAdapter:
-    """Inspect a Hugging Face model and construct the matching adapter.
+    """Return a Seq2SeqAdapter or CausalAdapter, based on model.config.is_encoder_decoder.
 
-    Args:
-        model: A loaded Hugging Face model. Must be a `PreTrainedModel`
-            capable of generation (`model.can_generate()`), either
-            encoder-decoder (seq2seq) or decoder-only (causal).
-        tokenizer: The model's matching tokenizer.
-        device: ``"cpu"`` or ``"mps"``.
-
-    Returns:
-        A :class:`~llm_efficiency_attack.adapters.seq2seq.Seq2SeqAdapter` if
-        ``model.config.is_encoder_decoder`` is ``True``, otherwise a
-        :class:`~llm_efficiency_attack.adapters.causal.CausalAdapter`.
-
-    Raises:
-        UnsupportedModelError: If ``model`` has no ``config`` attribute, is
-            not generation-capable (e.g. an encoder-only model like BERT), or
-            otherwise isn't a HF model this library knows how to attack. The
-            error names what was found and what was expected.
+    Raises UnsupportedModelError (naming what was found) if model has no
+    `.config`, or isn't generation-capable (e.g. an encoder-only model like BERT).
     """
     config = getattr(model, "config", None)
     if config is None:
